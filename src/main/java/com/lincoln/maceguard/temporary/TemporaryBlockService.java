@@ -2,12 +2,14 @@ package com.lincoln.maceguard.temporary;
 
 import com.lincoln.maceguard.storage.TemporaryBlockRepository;
 import org.bukkit.Bukkit;
+import org.bukkit.Material;
 import org.bukkit.World;
 import org.bukkit.block.Block;
 import org.bukkit.block.data.BlockData;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
+import org.bukkit.event.block.BlockFromToEvent;
 import org.bukkit.event.world.ChunkLoadEvent;
 import org.bukkit.plugin.java.JavaPlugin;
 import org.bukkit.scheduler.BukkitTask;
@@ -148,6 +150,33 @@ public final class TemporaryBlockService implements Listener {
     }
 
     public int count() { return tracked.size(); }
+
+    /** Retire a Warzone web record after water actually displaces the web. */
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onWaterFlow(BlockFromToEvent event) {
+        if (shuttingDown || event.isCancelled() || event.getBlock().getType() != Material.WATER)
+            return;
+        Block target = event.getToBlock();
+        if (target.getType() != Material.COBWEB) return;
+        String key = coordinateKey(target.getWorld().getUID().toString(),
+                target.getX(), target.getY(), target.getZ());
+        TemporaryBlock entry = tracked.get(key);
+        if (entry == null || !entry.warzoneOwned() || !entry.isKind(TemporaryBlock.Kind.COBWEB))
+            return;
+        plugin.getServer().getScheduler().runTask(plugin, () -> retireWaterDisplacedWeb(key, entry));
+    }
+
+    private void retireWaterDisplacedWeb(String key, TemporaryBlock entry) {
+        // A delayed event must not retire a replacement admission, even if its data is identical.
+        if (shuttingDown || tracked.get(key) != entry || emergencyRecovery.containsKey(key)) return;
+        World world = world(entry);
+        if (world == null || !world.isChunkLoaded(entry.x() >> 4, entry.z() >> 4)) return;
+        Block block = world.getBlockAt(entry.x(), entry.y(), entry.z());
+        if (block.getType() != Material.WATER) return;
+        removeObservedEntry(key, entry, RestoreOutcome.terminal(TerminalReason.CURRENT_BLOCK_DIFFERENT,
+                block.getBlockData().getAsString(true)));
+        persist();
+    }
 
     public int emergencyRecoveryCount() { return emergencyRecovery.size(); }
 
@@ -704,7 +733,7 @@ public final class TemporaryBlockService implements Listener {
         RestoreOutcome outcome = restoreLoaded(world, currentEntry,
                 TerminalReason.PERSISTENCE_ROLLBACK);
         if (!outcome.terminal()) return;
-        removeRecoveryEntry(recoveryEntry.key(), currentEntry, outcome);
+        removeObservedEntry(recoveryEntry.key(), currentEntry, outcome);
         pass.remaining.remove(recoveryEntry.key());
         pass.removed++;
     }
@@ -795,7 +824,7 @@ public final class TemporaryBlockService implements Listener {
         }
     }
 
-    private void removeRecoveryEntry(String key, TemporaryBlock entry, RestoreOutcome outcome) {
+    private void removeObservedEntry(String key, TemporaryBlock entry, RestoreOutcome outcome) {
         recordTrace(entry, outcome.reason().name(), outcome.observedCurrentBlockData());
         tracked.remove(key);
         terminalReasons.merge(outcome.reason(), 1L, Long::sum);
@@ -895,7 +924,11 @@ private String recoveryEntryNoun(int pending) {
     }
 
     private String key(TemporaryBlock entry) {
-        return entry.worldUuid() + ":" + entry.x() + ":" + entry.y() + ":" + entry.z();
+        return coordinateKey(entry.worldUuid(), entry.x(), entry.y(), entry.z());
+    }
+
+    private static String coordinateKey(String worldUuid, int x, int y, int z) {
+        return worldUuid + ":" + x + ":" + y + ":" + z;
     }
 
     public record Diagnostics(int tracked, long expired, long pendingClear,

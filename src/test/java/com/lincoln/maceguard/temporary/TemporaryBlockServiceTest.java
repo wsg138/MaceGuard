@@ -7,6 +7,7 @@ import org.bukkit.Server;
 import org.bukkit.World;
 import org.bukkit.block.Block;
 import org.bukkit.block.data.BlockData;
+import org.bukkit.event.block.BlockFromToEvent;
 import org.bukkit.plugin.java.JavaPlugin;
 import org.bukkit.scheduler.BukkitScheduler;
 import org.bukkit.scheduler.BukkitTask;
@@ -338,6 +339,95 @@ class TemporaryBlockServiceTest {
         assertEquals(Material.AIR, block.material);
         assertEquals(AIR_DATA, block.data);
         assertEquals(0, service.count());
+    }
+
+    @Test
+    void waterDisplacementReleasesOnlyTheManagedWebAndPersistsRetirement() throws Exception {
+        WorldHarness world = world();
+        String file = "water-displaced.json";
+        TemporaryBlockService service = service(file, Runnable::run, 10);
+        BlockHarness web = world.block(14, 64, 14, Material.COBWEB, COBWEB_DATA);
+        BlockHarness adjacent = world.block(14, 64, 15, Material.WATER, SOURCE_WATER_DATA);
+        assertTrue(service.track(web.block, AIR_DATA, 60_000L, true));
+        Deque<Runnable> deferred = deferFluidCheck();
+        service.onWaterFlow(waterFlow(web));
+        assertEquals(1, service.count());
+
+        web.set(Material.WATER, SOURCE_WATER_DATA);
+        deferred.removeFirst().run();
+
+        assertEquals(Material.WATER, web.material);
+        assertEquals(Material.WATER, adjacent.material);
+        assertEquals(0, service.count());
+        assertEquals(1L, service.terminalReasonCounts().get(TemporaryBlockService.TerminalReason.CURRENT_BLOCK_DIFFERENT));
+        assertTrue(new TemporaryBlockRepository(directory.resolve(file)).load().isEmpty());
+        web.set(Material.COBWEB, COBWEB_DATA);
+        assertTrue(service.track(web.block, SOURCE_WATER_DATA, 70_000L, true));
+    }
+
+    @Test
+    void waterFlowDoesNotRetireAWebThatRemainsInPlace() {
+        WorldHarness world = world();
+        TemporaryBlockService service = service("water-no-change.json", Runnable::run, 10);
+        BlockHarness web = world.block(15, 64, 15, Material.COBWEB, COBWEB_DATA);
+        assertTrue(service.track(web.block, AIR_DATA, 60_000L, true));
+        Deque<Runnable> deferred = deferFluidCheck();
+        service.onWaterFlow(waterFlow(web));
+        deferred.removeFirst().run();
+        assertEquals(1, service.count());
+        assertFalse(service.track(web.block, SOURCE_WATER_DATA, 70_000L, true));
+    }
+
+    @Test
+    void waterFlowLeavesUntrackedNonWarzoneAndCancelledWebsAlone() {
+        WorldHarness world = world();
+        TemporaryBlockService service = service("water-scope.json", Runnable::run, 10);
+        BlockHarness unrelated = world.block(16, 64, 16, Material.COBWEB, COBWEB_DATA);
+        BlockHarness cancelled = world.block(16, 64, 17, Material.COBWEB, COBWEB_DATA);
+        BlockHarness untracked = world.block(16, 64, 18, Material.COBWEB, COBWEB_DATA);
+        assertTrue(service.track(unrelated.block, AIR_DATA, 60_000L, false));
+        assertTrue(service.track(cancelled.block, AIR_DATA, 60_000L, true));
+        BlockFromToEvent cancelledFlow = waterFlow(cancelled);
+        when(cancelledFlow.isCancelled()).thenReturn(true);
+        Deque<Runnable> deferred = deferFluidCheck();
+        service.onWaterFlow(waterFlow(unrelated));
+        service.onWaterFlow(waterFlow(untracked));
+        service.onWaterFlow(cancelledFlow);
+        assertTrue(deferred.isEmpty());
+        assertEquals(2, service.count());
+    }
+
+    @Test
+    void delayedWaterFlowDoesNotRetireAReplacementAdmission() {
+        WorldHarness world = world();
+        TemporaryBlockService service = service("water-replacement.json", Runnable::run, 10);
+        BlockHarness web = world.block(17, 64, 17, Material.COBWEB, COBWEB_DATA);
+        assertTrue(service.track(web.block, AIR_DATA, 60_000L, true));
+        Deque<Runnable> deferred = deferFluidCheck();
+        service.onWaterFlow(waterFlow(web));
+
+        assertEquals(1, service.discardMatching(entry -> true));
+        assertTrue(service.track(web.block, AIR_DATA, 60_000L, true));
+        web.set(Material.WATER, SOURCE_WATER_DATA);
+        deferred.removeFirst().run();
+
+        assertEquals(1, service.count());
+    }
+
+    private Deque<Runnable> deferFluidCheck() {
+        Deque<Runnable> deferred = new ArrayDeque<>();
+        when(plugin.getServer().getScheduler().runTask(eq(plugin), any(Runnable.class)))
+                .thenAnswer(call -> { deferred.add(call.getArgument(1)); return task; });
+        return deferred;
+    }
+
+    private BlockFromToEvent waterFlow(BlockHarness target) {
+        Block source = mock(Block.class);
+        when(source.getType()).thenReturn(Material.WATER);
+        BlockFromToEvent event = mock(BlockFromToEvent.class);
+        when(event.getBlock()).thenReturn(source);
+        when(event.getToBlock()).thenReturn(target.block);
+        return event;
     }
 
     private void assertRestores(String file, String originalData, Material material) {
